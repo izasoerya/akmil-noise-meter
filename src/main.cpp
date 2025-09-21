@@ -12,6 +12,7 @@
 #include <MD_MAX72xx.h>
 #include <SPI.h>
 #include <math.h>
+#include <TFT_eSPI.h>
 
 // ====== Konfigurasi WiFi ======
 const char *ssid = "Subhanallah";
@@ -68,6 +69,9 @@ float convertToDecibel(int adcValue)
 #define CS_PIN 27
 
 MD_Parola matrix = MD_Parola(HARDWARE_TYPE, DATA_PIN, CLK_PIN, CS_PIN, MAX_DEVICES);
+
+// ====== Konfigurasi TFT Display ======
+TFT_eSPI tft = TFT_eSPI(); // Invoke library
 
 // ====== Variabel Global & RTOS Handles ======
 String currentStatus = "DIEM";
@@ -178,28 +182,141 @@ void clearDisplay()
   taskEXIT_CRITICAL(&displayMux);
 }
 
+// ====== Fungsi TFT Display ======
+void initTFT()
+{
+  tft.init();
+  tft.setRotation(1); // Landscape mode
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextSize(2);
+
+  // Header
+  tft.setCursor(10, 10);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.println("NOISE MONITOR");
+
+  // Static labels
+  tft.setCursor(10, 40);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.println("Decibel:");
+
+  tft.setCursor(10, 70);
+  tft.println("Status:");
+
+  tft.setCursor(10, 100);
+  tft.println("ADC:");
+}
+
+void updateTFTDisplay(float decibel, String status, int adcValue)
+{
+  // Update decibel value
+  tft.setCursor(120, 40);
+  tft.setTextColor(TFT_YELLOW, TFT_BLACK);
+  tft.setTextSize(3);
+  tft.fillRect(120, 40, 200, 25, TFT_BLACK); // Clear previous value
+  tft.printf("%.1f dB", decibel);
+
+  // Update status with color coding
+  tft.setCursor(120, 70);
+  tft.setTextSize(2);
+  tft.fillRect(120, 70, 200, 20, TFT_BLACK); // Clear previous value
+  if (status == "BERISIK")
+  {
+    tft.setTextColor(TFT_RED, TFT_BLACK);
+  }
+  else
+  {
+    tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  }
+  tft.print(status);
+
+  // Update ADC value
+  tft.setCursor(120, 100);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  tft.setTextSize(2);
+  tft.fillRect(120, 100, 200, 20, TFT_BLACK); // Clear previous value
+  tft.printf("%d", adcValue);
+
+  // Draw decibel level bar
+  int barWidth = (int)((decibel - 30.0) * 240.0 / 70.0); // Scale 30-100dB to 0-240px
+  if (barWidth < 0)
+    barWidth = 0;
+  if (barWidth > 240)
+    barWidth = 240;
+
+  // Background bar
+  tft.fillRect(10, 130, 240, 20, TFT_DARKGREY);
+
+  // Level bar with color gradient
+  if (decibel < 50)
+  {
+    tft.fillRect(10, 130, barWidth, 20, TFT_GREEN);
+  }
+  else if (decibel < 70)
+  {
+    tft.fillRect(10, 130, barWidth, 20, TFT_YELLOW);
+  }
+  else
+  {
+    tft.fillRect(10, 130, barWidth, 20, TFT_RED);
+  }
+
+  // Threshold line
+  int thresholdPos = (int)((SOUND_THRESHOLD - 30.0) * 240.0 / 70.0);
+  tft.drawFastVLine(10 + thresholdPos, 125, 30, TFT_WHITE);
+}
+
 // ====== RTOS TASKS ======
 
-// Task 1: Sensor (Updated untuk menggunakan decibel)
+// Task 1: Sensor (Updated dengan latching mechanism dan TFT display)
 void sensorTask(void *pvParameters)
 {
   Serial.println("Sensor Task dimulai.");
   String lastStatus = "";
+  unsigned long berisikStartTime = 0;
+  const unsigned long LATCH_DURATION = 3000; // 3 detik dalam milliseconds
+  bool isLatched = false;
+
   for (;;)
   {
     int soundValue = analogRead(SENSOR_PIN);
     float decibelValue = convertToDecibel(soundValue);
     String newStatus = "DIEM";
+
+    // Cek apakah suara melebihi threshold
     if (decibelValue > SOUND_THRESHOLD)
     {
       newStatus = "BERISIK";
+      berisikStartTime = millis(); // Reset timer saat ada suara keras
+      isLatched = true;
       digitalWrite(21, HIGH);
+      Serial.printf("[Sensor Task] Suara keras terdeteksi: %.1f dB\n", decibelValue);
     }
     else
     {
-      newStatus = "DIEM";
-      digitalWrite(21, LOW);
+      // Cek apakah masih dalam periode latch
+      if (isLatched && (millis() - berisikStartTime < LATCH_DURATION))
+      {
+        newStatus = "BERISIK"; // Tetap BERISIK selama periode latch
+        digitalWrite(21, HIGH);
+        Serial.printf("[Sensor Task] Masih dalam latch period: %.1f dB (sisa: %lu ms)\n",
+                      decibelValue, LATCH_DURATION - (millis() - berisikStartTime));
+      }
+      else
+      {
+        newStatus = "DIEM";
+        isLatched = false;
+        digitalWrite(21, LOW);
+        if (lastStatus == "BERISIK")
+        {
+          Serial.printf("[Sensor Task] Latch period selesai: %.1f dB\n", decibelValue);
+        }
+      }
     }
+
+    // Update TFT display setiap kali ada pembacaan
+    updateTFTDisplay(decibelValue, newStatus, soundValue);
 
     if (newStatus != lastStatus)
     {
@@ -299,6 +416,10 @@ void setup()
   Serial.begin(115200);
   delay(1000);
   pinMode(21, OUTPUT);
+
+  // Initialize TFT Display
+  initTFT();
+  Serial.println("TFT Display initialized");
 
   matrix.begin();
   matrix.setIntensity(5);
